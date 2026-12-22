@@ -105,7 +105,8 @@ to only use models from the config.
   ```
 
   Each entry can set `name`, `capabilities` (`tools`, `input`, `output`) and `limit`
-  (`context`, `output`); anything left out keeps its default.
+  (`context`, `output`); anything left out keeps its default. `sharedContext` is described
+  [below](#shared-context-windows).
 - A same-named entry under the provider's `models` in `opencode.json` is still applied on top
   by opencode.
 - A config entry without a `name` (e.g. one that only sets `limit`) still gets the listed name.
@@ -115,6 +116,49 @@ to only use models from the config.
   sign-in never shows the previous account's models.
 - If a listing fails (server down, 5xx), the last good list is kept and a warning goes to
   stderr of opencode's server process.
+
+### Shared context windows
+
+`llama-server --parallel N --kv-unified` runs N slots over one context window: each request
+may use all of it, but the requests being decoded at the same time have to fit into it
+together. opencode knows one window per model and compacts every session against it on its
+own, so two sessions running side by side fill the pool long before either gets there.
+`sharedContext` makes the plugin compact against the pool:
+
+```jsonc
+["opencode-hauke-cloud", {
+  "models": {
+    "qwen4-35b-a3b": { "sharedContext": { "slots": 2 } }
+  }
+}]
+```
+
+- `slots` is the server's `--parallel`. The window is the model's `limit.context` as opencode
+  resolves it (the server's `-c`), whether set here or under the provider's `models` in
+  `opencode.json`; the setting works for any model of the provider, discovered or configured.
+  `buffer` is the room kept free, a token count or a share like opencode's
+  `compaction.buffer`; the default is the same `"15%"`, at least 16000 tokens.
+- The plugin follows the sessions working on the model at the same time. Once the largest
+  `slots` of them together come within the buffer of the window, it asks opencode to compact
+  the largest session, which happens at that session's next step. Only one compaction is
+  pending per model at a time, and a session whose compaction failed is left alone for five
+  minutes.
+- A session counts from the first request of a turn until the turn ends, tool calls in between
+  included. Subagents are sessions of their own: a parent that keeps working next to its
+  subagents shares the window with them, one that ended its turn to wait for them does not,
+  because llama-server saves idle slots to its RAM cache and clears them (`--cache-ram`,
+  `--cache-idle-slots`). A session alone in the window is left to opencode's own compaction.
+- It triggers compaction, it doesn't hold requests back. Sizes are known when a step ends, so a
+  large idle session that resumes next to a running one sends that one request as it is. What
+  the server does with a request that doesn't fit is its own business: with
+  `--kv-unified-preempt` it pauses and recomputes it, without it fails both with "Context size
+  has been exceeded".
+- Turn off opencode's background compaction for these models' sessions
+  (`"compaction": { "background": false }` in `opencode.json`): it summarizes a session while
+  that session keeps going, which is a second copy of it in the pool.
+- Only sessions of this opencode server are seen. Other clients of the same llama-server take
+  room the plugin doesn't know about; the buffer has to cover them.
+- Each requested compaction is logged to stderr of opencode's server process.
 
 ## Memory
 
@@ -172,7 +216,7 @@ All optional; the tuple form `["opencode-hauke-cloud", { ... }]` passes them.
 | `callbackPath` | `"/callback"` | Loopback path, same constraint. |
 | `loginTimeoutSeconds` | `300` | How long the browser login may take before the attempt is abandoned. |
 | `discoverModels` | `true` | List the models `<baseURL>/models` reports for the signed-in account. |
-| `models` | `{}` | Capabilities and limits of discovered models, by id or `*` pattern (see [Models](#models)). |
+| `models` | `{}` | Capabilities and limits of discovered models, and `sharedContext` of any model, by id or `*` pattern (see [Models](#models)). |
 | `memory` | `{}` | `false` turns memory off; otherwise the settings below. |
 
 `memory` settings:

@@ -5,6 +5,7 @@ import { decodeJwtClaims } from "./jwt.js"
 import { MEMORY_DEFAULTS, setupMemory, type MemoryOptions } from "./memory.js"
 import { fetchModels, matchOverrides, toModelInfo, type ModelOverride, type RemoteModel } from "./models.js"
 import { generatePkce, generateState } from "./pkce.js"
+import { setupSharedContext } from "./shared-context.js"
 import { exchangeCode, refreshAccessToken, resolveExpiryMs } from "./token.js"
 
 export interface HaukeCloudOptions {
@@ -35,6 +36,7 @@ export interface HaukeCloudOptions {
    * Capabilities and limits of discovered models, which the listing doesn't
    * report, keyed by model id or a pattern with "*" wildcards, e.g.
    * { "*-vl-*": { capabilities: { input: ["text", "image"] } } }.
+   * "sharedContext" applies to any model of the provider, discovered or not.
    */
   models?: Record<string, ModelOverride>
   /** Long-term memory through mem0, authenticated with the same login. false turns it off. */
@@ -356,6 +358,9 @@ const plugin: Plugin.Plugin = {
 
     const controller = new AbortController()
     if (opts.discoverModels) await discoverProviderModels(ctx, opts.provider, controller.signal, opts.models)
+    if (Object.values(opts.models).some((override) => override.sharedContext)) {
+      setupSharedContext(ctx, opts.provider, opts.models, controller.signal, PLUGIN_ID)
+    }
     const disposeMemory = opts.memory ? await setupMemory(ctx, opts.provider, opts.memory, PLUGIN_ID) : undefined
     return async () => {
       controller.abort()

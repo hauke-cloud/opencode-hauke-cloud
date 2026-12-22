@@ -39,6 +39,18 @@ export interface ModelOverride {
   name?: string
   capabilities?: { tools?: boolean; input?: string[]; output?: string[] }
   limit?: { context?: number; output?: number }
+  /** Set when the server runs several slots over one context window (see shared-context.ts). */
+  sharedContext?: SharedContextOptions
+}
+
+export interface SharedContextOptions {
+  /** Slots that share the model's context window (llama-server --parallel with --kv-unified). */
+  slots: number
+  /**
+   * Room kept free in the window, like opencode's compaction.buffer: a token
+   * count or a share such as "15%". Default: "15%", at least 16000 tokens.
+   */
+  buffer?: number | string
 }
 
 // The overrides that apply to a model id: patterns in the order they're
