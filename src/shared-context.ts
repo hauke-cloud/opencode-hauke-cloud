@@ -16,8 +16,10 @@
 // and clears it when another request needs the room. A session alone in the
 // window is left to opencode's own compaction.
 
+import { hostname } from "node:os"
 import type { Plugin } from "@opencode/plugin"
 import { matchOverrides, type ModelOverride, type SharedContextOptions } from "./models.js"
+import { createTrackerClient, type TrackerOptions } from "./tracker.js"
 
 // After a failed compaction the session is left alone this long, so one that
 // cannot be compacted (nothing older to replace) isn't asked again every step.
@@ -219,11 +221,17 @@ const EVENT_TYPES = [
 
 type Context = Parameters<Plugin.Plugin["setup"]>[0]
 
+// How often the tracker client is given the time: often enough for the
+// heartbeat the tracker asks for, which is a multiple of it.
+const TICK_MS = 5_000
+
 /**
- * Watches the provider's sessions for models whose overrides set
- * "sharedContext" and compacts them against the shared window. Ends with
- * `signal`. The event stream covers every session of the opencode server, so
- * sessions in other directories count too.
+ * Watches the provider's sessions and compacts them against the context
+ * windows they share: as the session tracker asks, where there is one that
+ * follows the model, and otherwise for models whose overrides set
+ * "sharedContext", against what this opencode server sees of the window.
+ * Ends with `signal`. The event stream covers every session of the opencode
+ * server, so sessions in other directories count too.
  */
 export function setupSharedContext(
   ctx: Context,
@@ -231,13 +239,46 @@ export function setupSharedContext(
   overrides: Record<string, ModelOverride>,
   signal: AbortSignal,
   logPrefix: string,
+  trackerOptions?: TrackerOptions | false,
 ) {
   // Plugins can request compactions since opencode 2.x; the types this package
   // builds against may predate it.
-  const session = ctx.session as unknown as { compact?: (input: { sessionID: string }) => Promise<unknown> }
-  if (typeof session.compact !== "function") {
-    console.warn(`${logPrefix}: this opencode version has no session.compact for plugins; "sharedContext" is ignored.`)
+  const session = ctx.session as unknown as { compact?: (input: { sessionID: string }) => Promise<unknown> } | undefined
+  if (typeof session?.compact !== "function") {
+    // Worth a line where it was asked for; the tracker is on by default and
+    // stays quiet.
+    if (Object.values(overrides).some((override) => override.sharedContext)) {
+      console.warn(`${logPrefix}: this opencode version has no session.compact for plugins; "sharedContext" is ignored.`)
+    }
     return
+  }
+  const compact = async (sessionID: string) => {
+    await session.compact!({ sessionID })
+  }
+  const log = (message: string) => console.warn(`${logPrefix}: ${message}`)
+
+  const remote = trackerOptions
+    ? createTrackerClient({
+        baseURL: trackerOptions.baseURL,
+        providerID,
+        // resolve() refreshes the token through the plugin's own refresh()
+        // when it is about to expire, as for every other use of it.
+        token: async () => {
+          const connection = await ctx.integration.connection.active(providerID)
+          const credential = connection ? await ctx.integration.connection.resolve(connection) : undefined
+          return credential?.type === "oauth" ? credential.access : undefined
+        },
+        compact,
+        client: hostname(),
+        log,
+      })
+    : undefined
+  if (remote) {
+    void remote.start()
+    const timer = setInterval(() => remote.tick(), TICK_MS)
+    // Reporting sessions is no reason to keep a process alive.
+    timer.unref?.()
+    signal.addEventListener("abort", () => clearInterval(timer), { once: true })
   }
 
   // Windows come from opencode rather than from the overrides, so a limit set
@@ -260,13 +301,15 @@ export function setupSharedContext(
     return result
   }
 
+  // What this server sees of a window on its own. A model the tracker follows
+  // is left to the tracker, which sees the sessions of every instance; while
+  // it cannot be reached, this is what remains.
   const tracker = createSharedContextTracker({
-    settings: (model) => (model.providerID === providerID ? sharedContextOf(overrides, model.id) : undefined),
+    settings: (model) =>
+      model.providerID === providerID && !remote?.inCharge(model.id) ? sharedContextOf(overrides, model.id) : undefined,
     window: async (model) => (await (windows ??= loadWindows())).get(model.id),
-    compact: async (sessionID) => {
-      await session.compact!({ sessionID })
-    },
-    log: (message) => console.warn(`${logPrefix}: ${message}`),
+    compact,
+    log,
   })
 
   // `types` keeps the text deltas of every session from being sent here;
@@ -282,6 +325,8 @@ export function setupSharedContext(
           continue
         }
         try {
+          // Queues its requests and returns: a slow tracker holds nothing up.
+          remote?.handle(event)
           await tracker.handle(event)
         } catch (error) {
           console.warn(`${logPrefix}: shared context handling of ${event.type} failed:`, error)

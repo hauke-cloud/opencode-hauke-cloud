@@ -49,6 +49,102 @@ test("fetchModels raises on a non-2xx response or a body without a data array", 
   )
 })
 
+test("fetchModels reads the modalities, tool calling and context window a listing reports", async () => {
+  await withMockFetch(
+    (async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            // llama-swap, capabilities configured or discovered.
+            {
+              id: "qwen4",
+              name: "Qwen4",
+              architecture: {
+                input_modalities: ["text", "image", "video"],
+                modality: "text+image+video->text",
+                output_modalities: ["text"],
+              },
+              capabilities: { function_calling: true, vision: true },
+              supported_parameters: ["tools", "tool_choice"],
+              context_length: 393_216,
+              context_window: 393_216,
+              meta: { llamaswap: { type: "model", context_tracking: { slots: 2 } }, n_ctx: 393_216 },
+            },
+            // llama-swap, modalities configured, the rest not discovered yet.
+            { id: "mimo", architecture: { input_modalities: ["text"], output_modalities: ["text"] } },
+            // llama-swap, never loaded and nothing configured.
+            { id: "bare", meta: { llamaswap: { type: "model" } }, status: { value: "unloaded" } },
+            // A single llama-server.
+            {
+              id: "server",
+              architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+              owned_by: "llamacpp",
+              meta: { n_ctx: 65_536, n_ctx_train: 262_144 },
+            },
+            // Nothing usable.
+            {
+              id: "odd",
+              architecture: { input_modalities: "text", output_modalities: [] },
+              capabilities: { function_calling: "yes" },
+              context_length: 0,
+              meta: null,
+            },
+          ],
+        }),
+        { status: 200 },
+      )) as typeof fetch,
+    async () => {
+      assert.deepEqual(await fetchModels("https://llm.example.com/v1", "t"), [
+        { id: "bare" },
+        { id: "mimo", capabilities: { input: ["text"], output: ["text"] } },
+        { id: "odd" },
+        {
+          id: "qwen4",
+          name: "Qwen4",
+          capabilities: { tools: true, input: ["text", "image", "video"], output: ["text"] },
+          context: 393_216,
+        },
+        { id: "server", capabilities: { input: ["text", "image"], output: ["text"] }, context: 65_536 },
+      ])
+    },
+  )
+})
+
+test("toModelInfo starts from what the listing reports and lets the overrides correct it", () => {
+  const listed = {
+    id: "qwen4",
+    capabilities: { tools: true, input: ["text", "image", "video"], output: ["text"] },
+    context: 393_216,
+  }
+  const info = toModelInfo("llama-swap", listed)
+  assert.deepEqual(info.capabilities, { tools: true, input: ["text", "image", "video"], output: ["text"] })
+  assert.deepEqual(info.limit, { context: 393_216, output: 32_000 })
+
+  const corrected = toModelInfo("llama-swap", listed, [
+    { capabilities: { input: ["text", "image"] }, limit: { output: 16_384 } },
+  ])
+  assert.deepEqual(corrected.capabilities, { tools: true, input: ["text", "image"], output: ["text"] })
+  assert.deepEqual(corrected.limit, { context: 393_216, output: 16_384 })
+
+  // Modalities without the tools flag, e.g. a model that was never loaded: tool calling stays on.
+  const partial = toModelInfo("llama-swap", { id: "mimo", capabilities: { input: ["text"], output: ["text"] } })
+  assert.deepEqual(partial.capabilities, { tools: true, input: ["text"], output: ["text"] })
+  assert.deepEqual(partial.limit, { context: 200_000, output: 32_000 })
+})
+
+test("toModelInfo keeps the default output limit from taking a small listed window", () => {
+  assert.deepEqual(toModelInfo("llama-swap", { id: "tax", context: 32_768 }).limit, { context: 32_768, output: 8_192 })
+  assert.deepEqual(toModelInfo("llama-swap", { id: "vision", context: 65_536 }).limit, {
+    context: 65_536,
+    output: 16_384,
+  })
+  // A window set by an override is taken as written, as before.
+  assert.deepEqual(toModelInfo("llama-swap", { id: "tax" }, [{ limit: { context: 32_768 } }]).limit, {
+    context: 32_768,
+    output: 32_000,
+  })
+})
+
 test("toModelInfo falls back to the id for the name", () => {
   const info = toModelInfo("llama-swap", { id: "gpt-oss" })
   assert.equal(info.name, "gpt-oss")

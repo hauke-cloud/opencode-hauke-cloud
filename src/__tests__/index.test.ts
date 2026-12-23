@@ -94,6 +94,16 @@ test("resolveOptions defaults everything to hauke.cloud and lets each value be o
   assert.deepEqual(custom.memory.localProviders, ["ollama", "llama-swap"])
 
   assert.equal(resolveOptions({ memory: false }).memory, false)
+
+  // The session tracker is served next to the models unless told otherwise.
+  assert.deepEqual(defaults.tracker, { baseURL: "https://llama.llm.hauke.cloud/v2/tracker" })
+  assert.deepEqual(resolveOptions({ baseURL: "https://llm.example.com/v1/" }).tracker, {
+    baseURL: "https://llm.example.com/v1/tracker",
+  })
+  assert.deepEqual(resolveOptions({ tracker: { baseURL: "https://tracker.example.com/v1" } }).tracker, {
+    baseURL: "https://tracker.example.com/v1",
+  })
+  assert.equal(resolveOptions({ tracker: false }).tracker, false)
   assert.throws(() => resolveOptions({ providers: [baseOptions] }), /"providers" is not supported/)
 })
 

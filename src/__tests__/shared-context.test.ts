@@ -201,6 +201,12 @@ function fakeContext({ compact = true } = {}) {
         }
       },
     },
+    integration: {
+      connection: {
+        active: async () => ({ id: "connection" }),
+        resolve: async () => ({ type: "oauth", access: "token-1" }),
+      },
+    },
     session: compact
       ? {
           compact: async ({ sessionID }: { sessionID: string }) => {
@@ -293,4 +299,63 @@ test("setupSharedContext stays out of the way when opencode offers plugins no se
   }
   assert.equal(state.subscribed, undefined)
   assert.match(warnings.join("\n"), /"sharedContext" is ignored/)
+})
+
+test("a model the session tracker follows is left to the tracker, and comes back when the tracker is gone", async () => {
+  const { ctx, state, emit } = fakeContext()
+  const controller = new AbortController()
+  const warn = console.warn
+  console.warn = () => {}
+  const original = globalThis.fetch
+
+  // The tracker follows qwen4 and asks nobody to compact: for all this
+  // instance knows, it sees a smaller session elsewhere that is not worth it.
+  const tracker = { down: false, reports: 0 }
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (tracker.down) throw new TypeError("fetch failed")
+    const url = String(input)
+    assert.ok(url.startsWith("https://llm.example.com/v2/tracker/"), url)
+    if (url.endsWith("/models")) return Response.json({ models: [{ id: "qwen4", aliases: [] }] })
+    if (init?.method === "PUT") tracker.reports++
+    return Response.json({ tracked: true, compaction: { requested: false }, heartbeatSeconds: 20 })
+  }) as typeof fetch
+
+  try {
+    setupSharedContext(
+      ctx as never,
+      "llama-swap",
+      { qwen4: { sharedContext: { slots: 2 } } },
+      controller.signal,
+      "test",
+      { baseURL: "https://llm.example.com/v2/tracker" },
+    )
+    await settle()
+
+    const tokens = (total: number) => ({ input: total, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
+    const run = async (sessionID: string, total: number) => {
+      await emit({ type: "session.step.started", data: { sessionID, model: MODEL } })
+      await emit({ type: "session.step.ended", data: { sessionID, finish: "tool-calls", tokens: tokens(total) } })
+    }
+
+    // Past the threshold of 306,381 together, which on its own this
+    // instance would compact at.
+    await run("a", 160_000)
+    await run("b", 150_000)
+    await run("b", 155_000)
+    assert.ok(tracker.reports >= 4, `${tracker.reports} reports`)
+    assert.deepEqual(state.compacted, [], "the tracker is in charge and did not ask")
+
+    // The tracker goes away: the first report that fails hands the model
+    // back, and the next steps are judged here.
+    tracker.down = true
+    await run("b", 156_000)
+    await run("a", 160_000)
+    await run("b", 157_000)
+    assert.deepEqual(state.compacted, ["a"])
+  } finally {
+    globalThis.fetch = original
+    console.warn = warn
+    controller.abort()
+    await emit({ type: "shutdown" })
+  }
 })

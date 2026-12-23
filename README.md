@@ -7,6 +7,9 @@ hauke.cloud for [opencode](https://opencode.ai), in one plugin:
   `Authorization: Bearer <token>` on every model request.
 - **Models**: the plugin defines the `hauke-cloud` provider (the llama-swap endpoint at
   `llama.llm.hauke.cloud`) and lists its models from the server, for the signed-in account.
+- **Shared context windows**: a model whose context window several sessions share is
+  compacted against what they hold together, across every opencode instance that uses it,
+  through the session tracker next to the models.
 - **Memory**: long-term memory through the self-hosted mem0 service, authenticated with the
   same login. Tools to search, add, list and delete memories, plus automatic recall into the
   system prompt and capture of durable facts from what you write.
@@ -90,10 +93,19 @@ token and adds every model the config doesn't already define. Set `"discoverMode
 to only use models from the config.
 
 - Names come from the listing's `name` field (llama-swap sends one), falling back to the id.
-- The listing carries no limits or modalities, so discovered models get opencode's defaults
-  (200K context, 32K output, text in and out, tool calling on). The plugin's `models` option
-  corrects them, keyed by model id or by a pattern where `*` matches anything. Patterns apply
-  in the order they're written, then the exact id, so the most specific entry wins:
+- Modalities, tool calling and the context window come from the listing where it reports
+  them: `architecture.input_modalities` and `output_modalities`, `capabilities.function_calling`
+  and `context_length` (`meta.n_ctx` on a single llama-server). llama-swap sends these from a
+  model's `capabilities` in its config, or from what it discovered once the model had been
+  loaded; without a `store.path` it forgets the discovered values on a restart, so set them
+  in its config for models that should be listed correctly from the start.
+- Whatever the listing leaves out keeps opencode's defaults: 200K context, 32K output, text in
+  and out, tool calling on. A listing never turns tool calling off: llama-swap only reports
+  that a model has it. The output limit is never listed: it is 32K, or a quarter of a listed
+  window smaller than 128K.
+- The plugin's `models` option corrects the result, keyed by model id or by a pattern where
+  `*` matches anything. Patterns apply in the order they're written, then the exact id, so
+  the most specific entry wins:
 
   ```jsonc
   ["opencode-hauke-cloud", {
@@ -105,7 +117,7 @@ to only use models from the config.
   ```
 
   Each entry can set `name`, `capabilities` (`tools`, `input`, `output`) and `limit`
-  (`context`, `output`); anything left out keeps its default. `sharedContext` is described
+  (`context`, `output`); anything left out stays as listed or defaulted. `sharedContext` is described
   [below](#shared-context-windows).
 - A same-named entry under the provider's `models` in `opencode.json` is still applied on top
   by opencode.
@@ -123,7 +135,41 @@ to only use models from the config.
 may use all of it, but the requests being decoded at the same time have to fit into it
 together. opencode knows one window per model and compacts every session against it on its
 own, so two sessions running side by side fill the pool long before either gets there.
-`sharedContext` makes the plugin compact against the pool:
+
+The plugin compacts against the pool instead, in one of two ways.
+
+#### With the session tracker
+
+[opencode-session-tracker](https://git.hauke.cloud/hauke-cloud-internal/opencode-session-tracker)
+is where the opencode instances that use such a model meet: on other machines, and of other
+users. The plugin reports every session of a tracked model there (its model, its size and
+whether it is in a turn), and the tracker answers with whether that session has to compact:
+once the largest sessions running together come within the buffer of the window, the largest
+one is asked. The plugin then asks opencode to compact it, which happens at the session's
+next step, and reports how that went.
+
+- Nothing needs configuring. The tracker is expected at `<baseURL>/tracker`, with the same
+  sign-in as the models; `"tracker": { "baseURL": "..." }` points elsewhere and
+  `"tracker": false` turns it off.
+- Which models are tracked is the tracker's knowledge: it reads the server's model list and
+  follows the models that declare shared slots there (`metadata.context_tracking.slots` in
+  llama-swap's configuration). Sessions of other models and of other providers are never
+  reported.
+- A session in a turn is reported again every 20 seconds, so that a long tool call isn't taken
+  for an opencode that went away. A session that goes idle says so once and is then quiet.
+- What is sent: the session id, the model id, a token count, whether the session is in a turn
+  and the host name of the machine. No message content. The tracker files a session under the
+  account of the access token, and nobody else can see it.
+- The tracker is advice, not a gate. While it can't be reached (not deployed, down, signed
+  out) nothing is reported and nothing waits for it: one warning goes to stderr of opencode's
+  server process, it is tried again after 30 seconds and then at growing intervals up to ten
+  minutes, and `sharedContext` below applies in the meantime.
+
+#### Without it: `sharedContext`
+
+For a server without a tracker, or as what remains while the tracker can't be reached,
+`sharedContext` makes the plugin compact against what this opencode server sees of the pool.
+For a model the tracker follows, it is used only while the tracker can't be reached.
 
 ```jsonc
 ["opencode-hauke-cloud", {
@@ -157,7 +203,8 @@ own, so two sessions running side by side fill the pool long before either gets 
   (`"compaction": { "background": false }` in `opencode.json`): it summarizes a session while
   that session keeps going, which is a second copy of it in the pool.
 - Only sessions of this opencode server are seen. Other clients of the same llama-server take
-  room the plugin doesn't know about; the buffer has to cover them.
+  room the plugin doesn't know about; the buffer has to cover them, or the session tracker
+  above.
 - Each requested compaction is logged to stderr of opencode's server process.
 
 ## Memory
@@ -208,7 +255,7 @@ All optional; the tuple form `["opencode-hauke-cloud", { ... }]` passes them.
 | --- | --- | --- |
 | `provider` | `"hauke-cloud"` | Id of the provider and integration the plugin defines. |
 | `name` | `"hauke.cloud"` | Display name of the provider and integration. |
-| `baseURL` | `"https://llama.llm.hauke.cloud/v1"` | OpenAI-compatible endpoint of the models. |
+| `baseURL` | `"https://llama.llm.hauke.cloud/v2"` | OpenAI-compatible endpoint of the models. |
 | `issuer` | `"https://id.hauke.cloud/realms/cloud"` | OIDC issuer; `<issuer>/.well-known/openid-configuration` must resolve. |
 | `clientId` | `"prod-llama-swap-opencode"` | Public client id registered above. |
 | `scope` | `"openid profile email offline_access"` | Space-separated. |
@@ -217,6 +264,7 @@ All optional; the tuple form `["opencode-hauke-cloud", { ... }]` passes them.
 | `loginTimeoutSeconds` | `300` | How long the browser login may take before the attempt is abandoned. |
 | `discoverModels` | `true` | List the models `<baseURL>/models` reports for the signed-in account. |
 | `models` | `{}` | Capabilities and limits of discovered models, and `sharedContext` of any model, by id or `*` pattern (see [Models](#models)). |
+| `tracker` | `{ "baseURL": "<baseURL>/tracker" }` | The session tracker for [shared context windows](#shared-context-windows); `false` turns it off. |
 | `memory` | `{}` | `false` turns memory off; otherwise the settings below. |
 
 `memory` settings:

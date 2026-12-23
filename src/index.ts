@@ -6,6 +6,7 @@ import { MEMORY_DEFAULTS, setupMemory, type MemoryOptions } from "./memory.js"
 import { fetchModels, matchOverrides, toModelInfo, type ModelOverride, type RemoteModel } from "./models.js"
 import { generatePkce, generateState } from "./pkce.js"
 import { setupSharedContext } from "./shared-context.js"
+import type { TrackerOptions } from "./tracker.js"
 import { exchangeCode, refreshAccessToken, resolveExpiryMs } from "./token.js"
 
 export interface HaukeCloudOptions {
@@ -33,12 +34,19 @@ export interface HaukeCloudOptions {
    */
   discoverModels?: boolean
   /**
-   * Capabilities and limits of discovered models, which the listing doesn't
-   * report, keyed by model id or a pattern with "*" wildcards, e.g.
+   * Capabilities and limits of discovered models, where the listing doesn't
+   * report them or reports them wrongly, keyed by model id or a pattern with
+   * "*" wildcards, e.g.
    * { "*-vl-*": { capabilities: { input: ["text", "image"] } } }.
    * "sharedContext" applies to any model of the provider, discovered or not.
    */
   models?: Record<string, ModelOverride>
+  /**
+   * opencode-session-tracker, which tells a session to compact when it and
+   * the sessions of other opencode instances fill a context window they
+   * share. Default: "<baseURL>/tracker". false turns it off.
+   */
+  tracker?: false | Partial<TrackerOptions>
   /** Long-term memory through mem0, authenticated with the same login. false turns it off. */
   memory?: false | Partial<MemoryOptions>
 }
@@ -53,7 +61,7 @@ export const METHOD_ID = "oidc" as Credential.OAuth["methodID"]
 export const DEFAULTS = {
   provider: "hauke-cloud",
   name: "hauke.cloud",
-  baseURL: "https://llama.llm.hauke.cloud/v1",
+  baseURL: "https://llama.llm.hauke.cloud/v2",
   issuer: "https://id.hauke.cloud/realms/cloud",
   clientId: "prod-llama-swap-opencode",
   scope: "openid profile email offline_access",
@@ -79,6 +87,7 @@ export interface ResolvedOptions {
   loginTimeoutMs: number
   discoverModels: boolean
   models: Record<string, ModelOverride>
+  tracker: TrackerOptions | false
   memory: MemoryOptions | false
 }
 
@@ -91,10 +100,11 @@ export function resolveOptions(options: unknown): ResolvedOptions {
     )
   }
   const provider = o.provider ?? DEFAULTS.provider
+  const baseURL = o.baseURL ?? DEFAULTS.baseURL
   return {
     provider,
     name: o.name ?? DEFAULTS.name,
-    baseURL: o.baseURL ?? DEFAULTS.baseURL,
+    baseURL,
     issuer: o.issuer ?? DEFAULTS.issuer,
     clientId: o.clientId ?? DEFAULTS.clientId,
     scope: o.scope ?? DEFAULTS.scope,
@@ -103,6 +113,8 @@ export function resolveOptions(options: unknown): ResolvedOptions {
     loginTimeoutMs: (o.loginTimeoutSeconds ?? DEFAULTS.loginTimeoutSeconds) * 1000,
     discoverModels: o.discoverModels ?? DEFAULTS.discoverModels,
     models: o.models ?? {},
+    // The tracker is served next to the models, under the same sign-in.
+    tracker: o.tracker === false ? false : { baseURL: `${baseURL.replace(/\/+$/, "")}/tracker`, ...(o.tracker ?? {}) },
     memory:
       o.memory === false
         ? false
@@ -358,8 +370,8 @@ const plugin: Plugin.Plugin = {
 
     const controller = new AbortController()
     if (opts.discoverModels) await discoverProviderModels(ctx, opts.provider, controller.signal, opts.models)
-    if (Object.values(opts.models).some((override) => override.sharedContext)) {
-      setupSharedContext(ctx, opts.provider, opts.models, controller.signal, PLUGIN_ID)
+    if (opts.tracker || Object.values(opts.models).some((override) => override.sharedContext)) {
+      setupSharedContext(ctx, opts.provider, opts.models, controller.signal, PLUGIN_ID, opts.tracker)
     }
     const disposeMemory = opts.memory ? await setupMemory(ctx, opts.provider, opts.memory, PLUGIN_ID) : undefined
     return async () => {
